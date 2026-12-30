@@ -1,50 +1,63 @@
 package application;
 
-import java.io.File;
 import java.io.IOException;
-import java.time.DayOfWeek;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.Month;
-import java.util.HashMap;
+import java.time.YearMonth;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-
-import javax.xml.bind.JAXBContext;
-import javax.xml.bind.JAXBException;
-import javax.xml.bind.Marshaller;
-import javax.xml.bind.Unmarshaller;
 
 import application.jaxb.WorkingDayTime;
 import application.jaxb.WorkingLog;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
-import javafx.beans.value.ChangeListener;
-import javafx.beans.value.ObservableValue;
-import javafx.concurrent.Task;
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.beans.property.ReadOnlyBooleanProperty;
+import javafx.beans.property.ReadOnlyStringProperty;
+import javafx.collections.FXCollections;
+import javafx.collections.ObservableList;
 import javafx.fxml.FXML;
+import javafx.geometry.Insets;
 import javafx.scene.chart.BarChart;
-import javafx.scene.chart.CategoryAxis;
-import javafx.scene.chart.NumberAxis;
 import javafx.scene.chart.XYChart;
 import javafx.scene.control.Accordion;
+import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonType;
+import javafx.scene.control.DatePicker;
+import javafx.scene.control.Dialog;
+import javafx.scene.control.Label;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
+import javafx.scene.control.TextInputDialog;
 import javafx.scene.control.TitledPane;
-import javafx.scene.control.cell.PropertyValueFactory;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyCodeCombination;
+import javafx.scene.input.KeyCombination;
+import javafx.scene.layout.GridPane;
+import javafx.stage.FileChooser;
 
 public class ClockController {
+
+	private static final Logger LOG = Logger.getLogger(ClockController.class.getName());
+
+	private static final javafx.util.Duration DISPLAY_INTERVAL = javafx.util.Duration.millis(200);
+	private static final javafx.util.Duration SAVE_INTERVAL = javafx.util.Duration.seconds(60);
 
 	@FXML
 	Button bStartStop;
 
 	@FXML
-	Button bSave;
+	Button bReset;
 
 	@FXML
 	TextField tfSeconds;
@@ -65,314 +78,274 @@ public class ClockController {
 	Accordion accordion;
 
 	@FXML
-	BarChart<String, Integer> bChart;
+	BarChart<String, Number> bChart;
 
-	/*
-	 * The state of the Clock
-	 */
-	STATE currentState;
-
-	/* The time of the chronometer */
-	Duration mlastedTime = Duration.ZERO;
-
-	/* the time when the action starts */
-	LocalDateTime startTime;
-
-	/* table view */
 	@FXML
-	TableView<WorkingDayTime> tvWorkingDay = new TableView<WorkingDayTime>();
+	TableView<WorkingDayTime> tvWorkingDay;
 
-	/* Logger */
-	Logger log = Logger.getLogger(ClockController.class.getName());
+	@FXML
+	Label lStats;
 
-	private Timeline timeFieldTimeLine;
+	private final ElapsedTimer timer = new ElapsedTimer();
+	private final SimpleStringProperty displayText = new SimpleStringProperty("00:00:00");
+	private final SimpleBooleanProperty running = new SimpleBooleanProperty(false);
+	private final ObservableList<WorkingDayTime> rows = FXCollections.observableArrayList();
 
-	private Timeline saveTimeLine;
-
-	// private List<WorkingDayTime> workingDateList;
-
+	private WorkingLogRepository repository;
+	private Settings settings;
 	private WorkingLog workingLog;
+	/** The day the timer is currently accumulating into. */
+	private LocalDate currentDay;
 
-	private void resizeSceneWindow() {
-		if (accordion.getExpandedPane() != null) {
-			ClockController.this.bSave.getScene().getWindow().setHeight(360);
-		} else {
-			ClockController.this.bSave.getScene().getWindow().setHeight(200);
-
-		}
-	}
+	private Timeline displayTimeline;
+	private Timeline saveTimeline;
 
 	public void initialize() {
+		Path dir = Paths.get(System.getProperty("clockfx.dataDir", "."));
+		repository = new WorkingLogRepository(dir.resolve("working.xml"));
+		settings = Settings.load(dir.resolve("clockfx.properties"));
 
-		currentState = STATE.ZERO;
-		bStartStop.setOnAction(event -> {
-			manageStartStopAction();
-		});
-		bStartStop.setText("Start!");
+		workingLog = repository.load();
+		currentDay = LocalDate.now();
+		timer.set(workingLog.getDuration(currentDay));
 
-		tfSeconds.setText("00");
-		tfMinutes.setText("00");
-		tfHours.setText("00");
+		displayTimeline = new Timeline(new KeyFrame(DISPLAY_INTERVAL, e -> tick()));
+		displayTimeline.setCycleCount(Animation.INDEFINITE);
+		saveTimeline = new Timeline(new KeyFrame(SAVE_INTERVAL, e -> persist()));
+		saveTimeline.setCycleCount(Animation.INDEFINITE);
 
-		loadInitialTime();
-
-		// Accordion
-		accordion.expandedPaneProperty().addListener(new ChangeListener<TitledPane>() {
-
-			@Override
-			public void changed(ObservableValue<? extends TitledPane> observable, TitledPane oldValue,
-					TitledPane newValue) {
-				resizeSceneWindow();
+		bStartStop.setOnAction(e -> toggle());
+		bReset.setOnAction(e -> reset());
+		accordion.expandedPaneProperty().addListener((o, oldV, newV) -> resizeSceneWindow());
+		bStartStop.sceneProperty().addListener((o, oldScene, scene) -> {
+			if (scene != null) {
+				scene.getAccelerators().put(new KeyCodeCombination(KeyCode.SPACE, KeyCombination.CONTROL_DOWN),
+						this::toggle);
 			}
-
 		});
 
-		// data section
-		TableColumn<WorkingDayTime, LocalDate> day = new TableColumn<WorkingDayTime, LocalDate>();
-		TableColumn<WorkingDayTime, Long> hours = new TableColumn<WorkingDayTime, Long>();
-		TableColumn<WorkingDayTime, Long> minutes = new TableColumn<WorkingDayTime, Long>();
-		TableColumn<WorkingDayTime, Long> seconds = new TableColumn<WorkingDayTime, Long>();
-		day.setText("Day");
-		hours.setText("Hours");
-		minutes.setText("Minutes");
-		seconds.setText("Seconds");
-		tvWorkingDay.getColumns().add(day);
-		tvWorkingDay.getColumns().add(hours);
-		tvWorkingDay.getColumns().add(minutes);
-		tvWorkingDay.getColumns().add(seconds);
-		day.setCellValueFactory(new PropertyValueFactory<WorkingDayTime, LocalDate>("date"));
-		hours.setCellValueFactory(new PropertyValueFactory<WorkingDayTime, Long>("hours"));
-		minutes.setCellValueFactory(new PropertyValueFactory<WorkingDayTime, Long>("minutes"));
-		seconds.setCellValueFactory(new PropertyValueFactory<WorkingDayTime, Long>("seconds"));
-		// order the table view by day
-		day.setSortType(TableColumn.SortType.DESCENDING);
-		tvWorkingDay.getSortOrder().add(day);
-		// This performs a sort
-		day.setSortable(true);
-		// test
-		bChart.getData().clear();
-
-		loadChartData();
-
+		buildTable();
+		refreshDisplay();
+		refreshViews();
 	}
 
-	private void manageStartStopAction() {
+	public ReadOnlyStringProperty displayTextProperty() {
+		return displayText;
+	}
 
-		startTime = LocalDateTime.now();
+	public ReadOnlyBooleanProperty runningProperty() {
+		return running;
+	}
 
-		if (currentState.equals(STATE.ZERO)) {
+	private void resizeSceneWindow() {
+		if (bStartStop.getScene() == null) {
+			return;
+		}
+		bStartStop.getScene().getWindow().setHeight(accordion.getExpandedPane() != null ? 520 : 200);
+	}
+
+	/** Start, or stop if running. Saves on stop. */
+	public void toggle() {
+		if (timer.isRunning()) {
+			timer.stop();
+			displayTimeline.stop();
+			saveTimeline.stop();
+			persist();
+			refreshViews();
+		} else {
+			currentDay = LocalDate.now();
+			timer.start();
+			displayTimeline.play();
+			saveTimeline.play();
+		}
+		running.set(timer.isRunning());
+		refreshDisplay();
+	}
+
+	private void reset() {
+		Alert confirm = new Alert(Alert.AlertType.CONFIRMATION, "Reset today's time to 00:00:00?", ButtonType.OK,
+				ButtonType.CANCEL);
+		confirm.setHeaderText(null);
+		if (confirm.showAndWait().filter(b -> b == ButtonType.OK).isPresent()) {
+			applyElapsed(Duration.ZERO);
+		}
+	}
+
+	@FXML
+	void editTime() {
+		TextInputDialog dialog = new TextInputDialog(LogStats.format(timer.elapsed()));
+		dialog.setTitle("Edit time");
+		dialog.setHeaderText("Set today's time (HH:MM:SS)");
+		Optional<String> result = dialog.showAndWait();
+		if (result.isPresent()) {
+			try {
+				applyElapsed(LogStats.parse(result.get()));
+			} catch (IllegalArgumentException e) {
+				new Alert(Alert.AlertType.ERROR, "Invalid time: " + result.get() + " (use HH:MM:SS)").showAndWait();
+			}
+		}
+	}
+
+	private void applyElapsed(Duration d) {
+		timer.set(d);
+		persist();
+		refreshDisplay();
+		refreshViews();
+	}
+
+	@FXML
+	void editSettings() {
+		TextField target = new TextField(Double.toString(settings.getDailyTargetHours()));
+		DatePicker start = new DatePicker(settings.getStartDate());
+		start.setPromptText("first logged day");
+		GridPane grid = new GridPane();
+		grid.setHgap(10);
+		grid.setVgap(10);
+		grid.setPadding(new Insets(15));
+		grid.addRow(0, new Label("Daily target (hours)"), target);
+		grid.addRow(1, new Label("Start date"), start);
+		Dialog<ButtonType> dialog = new Dialog<>();
+		dialog.setTitle("Settings");
+		dialog.getDialogPane().setContent(grid);
+		dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+		if (dialog.showAndWait().filter(b -> b == ButtonType.OK).isPresent()) {
+			try {
+				double hours = Double.parseDouble(target.getText().trim().replace(',', '.'));
+				if (hours <= 0 || hours > 24) {
+					throw new NumberFormatException();
+				}
+				settings.setDailyTargetHours(hours);
+				settings.setStartDate(start.getValue());
+				settings.save();
+				refreshViews();
+			} catch (NumberFormatException e) {
+				new Alert(Alert.AlertType.ERROR, "Daily target must be a number between 0 and 24.").showAndWait();
+			}
+		}
+	}
+
+	@FXML
+	void exportCsv() {
+		FileChooser chooser = new FileChooser();
+		chooser.setTitle("Export history");
+		chooser.setInitialFileName("working-log.csv");
+		chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV", "*.csv"));
+		java.io.File f = chooser.showSaveDialog(bStartStop.getScene().getWindow());
+		if (f != null) {
+			try {
+				CsvExporter.export(workingLog, settings.getDailyTargetHours(), f.toPath());
+			} catch (IOException e) {
+				LOG.log(Level.SEVERE, "CSV export failed", e);
+				new Alert(Alert.AlertType.ERROR, "Export failed: " + e.getMessage()).showAndWait();
+			}
+		}
+	}
+
+	/** Called on every display tick; also handles midnight rollover while running. */
+	private void tick() {
+		LocalDate today = LocalDate.now();
+		if (!today.equals(currentDay)) {
+			persist();
+			timer.reset();
+			currentDay = today;
+			refreshViews();
+		}
+		refreshDisplay();
+	}
+
+	private void refreshDisplay() {
+		Duration d = timer.elapsed();
+		tfHours.setText(String.format("%02d", d.toHours()));
+		tfMinutes.setText(String.format("%02d", d.toMinutesPart()));
+		tfSeconds.setText(String.format("%02d", d.toSecondsPart()));
+		displayText.set(LogStats.format(d));
+
+		if (timer.isRunning()) {
 			bStartStop.setText("Stop!");
 			bStartStop.setId("buttonStop");
-			currentState = STATE.STARTED;
-			// loadInitialTime();
-
-			Task<Long> task = new Task<Long>() {
-				@Override
-				protected Long call() throws Exception {
-					updateGUI();
-					return null;
-				}
-			};
-			Thread t = new Thread(task);
-			t.start();
-
-		} else if (currentState.equals(STATE.PAUSED)) {
-			loadInitialTime();
-			bStartStop.setText("Stop!");
-			bStartStop.setId("buttonStop");
-			currentState = STATE.STARTED;
-			Task<Long> task = new Task<Long>() {
-
-				@Override
-				protected Long call() throws Exception {
-					updateGUI();
-					return null;
-				}
-			};
-
-			Thread t = new Thread(task);
-			t.start();
-
-		} else if (currentState.equals(STATE.STARTED)) {
-			timeFieldTimeLine.stop();
-			saveTimeLine.stop();
+		} else if (d.isZero()) {
+			bStartStop.setText("Start!");
+			bStartStop.setId(null);
+		} else {
 			bStartStop.setText("Continue!");
 			bStartStop.setId("buttonContinue");
-			saveTime();
-			currentState = STATE.PAUSED;
-
 		}
 	}
 
-	private void updateGUI() {
-		timeFieldTimeLine = new Timeline(new KeyFrame(javafx.util.Duration.millis(1000), ae -> updateTimeFields()));
-		timeFieldTimeLine.setCycleCount(Animation.INDEFINITE);
-		timeFieldTimeLine.play();
-
-		saveTimeLine = new Timeline(new KeyFrame(javafx.util.Duration.millis(60000), ae -> saveTime()));
-		saveTimeLine.setCycleCount(Animation.INDEFINITE);
-		saveTimeLine.play();
-
+	/** Writes the current day's elapsed time to working.xml. */
+	private void persist() {
+		Duration d = timer.elapsed();
+		if (d.isZero() && !workingLog.getLog().containsKey(currentDay.toString())) {
+			return;
+		}
+		workingLog.setDuration(currentDay, d);
+		repository.save(workingLog);
 	}
 
-	private Object updateTimeFields() {
-		if (mlastedTime.isZero()) {
-			mlastedTime = Duration.between(startTime, LocalDateTime.now());
-			startTime = LocalDateTime.now();
-		} else {
-			mlastedTime = mlastedTime.plus(Duration.between(startTime, LocalDateTime.now()));
-			startTime = LocalDateTime.now();
+	/** Stops the timer and saves; call when the window closes. */
+	public void shutdown() {
+		if (timer.isRunning()) {
+			timer.stop();
+			displayTimeline.stop();
+			saveTimeline.stop();
+			running.set(false);
 		}
-		tfSeconds.setText(padTimeDuration(mlastedTime.getSeconds() % 60));
-		tfMinutes.setText(padTimeDuration(mlastedTime.toMinutes() % 60));
-		tfHours.setText(padTimeDuration(mlastedTime.toHours()));
-		return null;
+		persist();
 	}
 
-	private void loadInitialTime() {
-
-		Unmarshaller u;
-		try {
-			File f = new File("working.xml");
-			if (f.exists()) {
-				JAXBContext jc = JAXBContext.newInstance(WorkingLog.class);
-				u = jc.createUnmarshaller();
-				workingLog = (WorkingLog) u.unmarshal(f);
-
-				//////
-				ReadworkingLog(workingLog);
-				//////
-				if (workingLog.getLog().containsKey(LocalDate.now().toString())) {
-					WorkingDayTime t = workingLog.getLog().get(LocalDate.now().toString());
-					mlastedTime = Duration.ofSeconds(t.getHours() * 3600 + t.getMinutes() * 60 + t.getSeconds());
-				}
-			} else {
-				mlastedTime = Duration.ZERO;
-			}
-
-		} catch (JAXBException e) {
-			log.log(Level.SEVERE, e.getMessage());
-		}
+	private void buildTable() {
+		TableColumn<WorkingDayTime, LocalDate> day = new TableColumn<>("Day");
+		day.setCellValueFactory(c -> new javafx.beans.property.SimpleObjectProperty<>(c.getValue().getDate()));
+		day.setSortType(TableColumn.SortType.DESCENDING);
+		TableColumn<WorkingDayTime, String> time = new TableColumn<>("Time");
+		time.setCellValueFactory(c -> new SimpleStringProperty(LogStats.format(c.getValue().toDuration())));
+		time.setSortable(false);
+		TableColumn<WorkingDayTime, String> balance = new TableColumn<>("vs target");
+		balance.setCellValueFactory(c -> new SimpleStringProperty(LogStats.format(
+				c.getValue().toDuration().minusSeconds(Math.round(settings.getDailyTargetHours() * 3600)))));
+		balance.setSortable(false);
+		tvWorkingDay.getColumns().setAll(day, time, balance);
+		tvWorkingDay.setItems(rows);
+		tvWorkingDay.getSortOrder().setAll(day);
 	}
 
-	public void ReadworkingLog(WorkingLog workingLog) {
+	/** Reloads the table, summary and chart from the in-memory log. */
+	private void refreshViews() {
+		LocalDate today = LocalDate.now();
+		LocalDate start = settings.effectiveStartDate(workingLog.firstDay(), today);
 
-		if (!workingLog.getLog().isEmpty()) {
-			tvWorkingDay.getItems().clear();
-			tvWorkingDay.getItems().addAll(workingLog.getLog().values());
-		}
+		rows.setAll(workingLog.entries());
+		tvWorkingDay.refresh();
+		tvWorkingDay.sort();
 
+		LogStats s = new LogStats(workingLog, start, today, settings.getDailyTargetHours());
+		lStats.setText(String.format("Total %s | Avg/day %s | Best %s%s | Balance %s (%d days)", LogStats.format(s.total),
+				LogStats.format(s.average), LogStats.format(s.longest), s.longestDay == null ? "" : " on " + s.longestDay,
+				LogStats.format(s.balance()), s.daysWorked));
+
+		loadChartData(start, today);
 	}
 
-	// todo: review logic
-	private Object saveTime() {
-		Unmarshaller u;
-		WorkingLog workingLog;
-		WorkingDayTime workingDayTime = null;// = new WorkingDayTime();
-		// WorkingDayTime workingDayTimeTest;
+	private void loadChartData(LocalDate start, LocalDate today) {
+		XYChart.Series<String, Number> expected = new XYChart.Series<>();
+		expected.setName("Total Hours");
+		XYChart.Series<String, Number> effective = new XYChart.Series<>();
+		effective.setName("Effective Hours");
 
-		try {
-			JAXBContext jc = JAXBContext.newInstance(WorkingLog.class);
-			File f = new File("working.xml");
-			if (!f.exists()) {
-				f.createNewFile();
-				workingLog = new WorkingLog();
-				// Initialize a record for today
-				workingDayTime = new WorkingDayTime();
-				workingDayTime.setDate(LocalDate.now());
-			} else {
-				u = jc.createUnmarshaller();
-				workingLog = (WorkingLog) u.unmarshal(f);
+		Map<YearMonth, Integer> days = WorkingDays.countByMonth(start, today);
+		Map<YearMonth, Double> worked = workingLog.getHoursByMonth();
+		Set<YearMonth> months = new HashSet<>(days.keySet());
+		months.addAll(worked.keySet());
+		months.stream().sorted().forEach(m -> {
+			expected.getData().add(new XYChart.Data<>(m.toString(),
+					(Number) (days.getOrDefault(m, 0) * settings.getDailyTargetHours())));
+			effective.getData().add(new XYChart.Data<>(m.toString(), (Number) worked.getOrDefault(m, 0.0)));
+		});
 
-				// look for today record
-				workingDayTime = workingLog.getLog().get(LocalDate.now().toString());
-
-				// if today's records does not exist create a new one
-				if (workingDayTime == null) {
-					workingDayTime = new WorkingDayTime();
-					workingDayTime.setDate(LocalDate.now());
-					workingLog.addWorkingDate(workingDayTime);
-				}
-			}
-
-			workingDayTime.setHours(mlastedTime.toHours());
-			workingDayTime.setMinutes(mlastedTime.toMinutes() % 60);
-			workingDayTime.setSeconds(mlastedTime.getSeconds() % 60);
-
-			// marshal to System.out
-			Marshaller m = jc.createMarshaller();
-
-			m.marshal(workingLog, f);
-		} catch (JAXBException | IOException e1) {
-			log.log(Level.SEVERE, e1.getMessage());
-		}
-		return null;
-	}
-
-	private String padTimeDuration(long duration) {
-		return String.format("%2s", String.valueOf(duration)).replace(' ', '0');
-	}
-
-	///// test
-	private void loadChartData() {
-
-		final CategoryAxis xAxis = new CategoryAxis();
-		final NumberAxis yAxis = new NumberAxis();
-		final BarChart<String, Number> bc = new BarChart<String, Number>(xAxis, yAxis);
-		bc.setTitle("Country Summary");
-		xAxis.setLabel("Country");
-		yAxis.setLabel("Value");
-
-		XYChart.Series<String, Integer> series_effectivehours = new XYChart.Series<String, Integer>();
-		series_effectivehours.setName("Effective Hours");
-
-		XYChart.Series<String, Integer> series_totalhours = new XYChart.Series<String, Integer>();
-		series_totalhours.setName("Total Hours");
-
-		Map<Month, Integer> data = getDaysByMonth(LocalDate.of(2016, 1, 1), LocalDate.now());
-
-		for (Month m : data.keySet()) {
-			series_totalhours.getData().add(new XYChart.Data<String, Integer>(m.toString(), data.get(m) * 8));
-		}
-
-		if (workingLog != null) {
-			Map<String, Double> log = workingLog.getHoursByMonth();
-			System.out.println(log);
-			log.forEach((k, v) -> {
-				series_effectivehours.getData().add(new XYChart.Data<String, Integer>(k, v.intValue()));
-			});
-		}
-
-		bChart.getData().addAll(series_totalhours, series_effectivehours);
+		bChart.getData().clear();
+		bChart.getData().add(expected);
+		bChart.getData().add(effective);
 		bChart.getXAxis().setLabel("Month");
 		bChart.getYAxis().setLabel("Hours");
 	}
-
-	Map<Month, Integer> getDaysByMonth(LocalDate start, LocalDate currentDay) {
-
-		Map<Month, Integer> daysByMonth = new HashMap<Month, Integer>();
-
-		LocalDate tempDate = start;
-
-		while (tempDate.isBefore(currentDay)) {
-			if (tempDate.getDayOfWeek().equals(DayOfWeek.SATURDAY)
-					|| tempDate.getDayOfWeek().equals(DayOfWeek.SUNDAY)) {
-				tempDate = tempDate.plusDays(1);
-				continue;
-			}
-			if (daysByMonth.get(tempDate.getMonth()) == null) {
-				daysByMonth.put(tempDate.getMonth(), 1);
-			} else {
-				daysByMonth.put(tempDate.getMonth(), daysByMonth.get(tempDate.getMonth()) + 1);
-			}
-			tempDate = tempDate.plusDays(1);
-		}
-
-		return daysByMonth;
-	}
-
-}
-
-enum STATE {
-	ZERO, STARTED, PAUSED
 }
