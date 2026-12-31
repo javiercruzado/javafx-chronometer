@@ -25,6 +25,8 @@ public class Main extends Application {
 		Scene scene = new Scene(root, 480, 175);
 		scene.getStylesheets().add(getClass().getResource("application.css").toExternalForm());
 		primaryStage.setScene(scene);
+		primaryStage.setMinWidth(360);
+		primaryStage.setMinHeight(175);
 		// Closing the window saves the current time.
 		primaryStage.setOnHidden(e -> controller.shutdown());
 		primaryStage.show();
