@@ -44,6 +44,7 @@ import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyCodeCombination;
 import javafx.scene.input.KeyCombination;
 import javafx.scene.layout.GridPane;
+import javafx.scene.layout.HBox;
 import javafx.stage.FileChooser;
 
 public class ClockController {
@@ -86,6 +87,11 @@ public class ClockController {
 	@FXML
 	Label lStats;
 
+	@FXML
+	HBox clockRow;
+
+	private double heightBeforeExpand = -1;
+
 	private final ElapsedTimer timer = new ElapsedTimer();
 	private final SimpleStringProperty displayText = new SimpleStringProperty("00:00:00");
 	private final SimpleBooleanProperty running = new SimpleBooleanProperty(false);
@@ -119,6 +125,7 @@ public class ClockController {
 		accordion.expandedPaneProperty().addListener((o, oldV, newV) -> resizeSceneWindow());
 		bStartStop.sceneProperty().addListener((o, oldScene, scene) -> {
 			if (scene != null) {
+				bindDigitFont(scene);
 				scene.getAccelerators().put(new KeyCodeCombination(KeyCode.SPACE, KeyCombination.CONTROL_DOWN),
 						this::toggle);
 			}
@@ -137,11 +144,38 @@ public class ClockController {
 		return running;
 	}
 
+	private static final double EXPANDED_MIN_HEIGHT = 480;
+
+	/** Grows the window when a pane opens (never shrinking it) and restores the previous height when all close. */
 	private void resizeSceneWindow() {
 		if (bStartStop.getScene() == null) {
 			return;
 		}
-		bStartStop.getScene().getWindow().setHeight(accordion.getExpandedPane() != null ? 520 : 200);
+		javafx.stage.Window w = bStartStop.getScene().getWindow();
+		if (accordion.getExpandedPane() != null) {
+			if (heightBeforeExpand < 0) {
+				heightBeforeExpand = w.getHeight();
+			}
+			if (w.getHeight() < EXPANDED_MIN_HEIGHT) {
+				w.setHeight(EXPANDED_MIN_HEIGHT);
+			}
+		} else if (heightBeforeExpand >= 0) {
+			w.setHeight(heightBeforeExpand);
+			heightBeforeExpand = -1;
+		}
+	}
+
+	/** Scales the clock digits with the available width. */
+	private void bindDigitFont(javafx.scene.Scene scene) {
+		javafx.beans.value.ChangeListener<Number> l = (o, a, width) -> {
+			double size = Math.max(16, Math.min(72, (width.doubleValue() - 160) / 3 / 3.2));
+			String style = "-fx-font-size: " + Math.round(size) + "px;";
+			tfHours.setStyle(style);
+			tfMinutes.setStyle(style);
+			tfSeconds.setStyle(style);
+		};
+		scene.widthProperty().addListener(l);
+		l.changed(null, 0, scene.getWidth());
 	}
 
 	/** Start, or stop if running. Saves on stop. */
